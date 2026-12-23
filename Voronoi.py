@@ -6,7 +6,7 @@
 import adsk.core, adsk.fusion, adsk.cam, traceback
 import json, tempfile
 from urllib.parse import unquote
-import os
+import math, os
 
 #############################################################################
 # global constants
@@ -386,6 +386,56 @@ def setFixedSketchPoints(sketchCurves, flag):
             # face) may not allow their fixed state to change.  Skip them so
             # the remaining (imported voronoi) curves are still updated.
             pass
+
+
+# Combined bbox, in sketch space, of a list of sketch curves.
+# Returns (xmin, ymin, xmax, ymax) in cm, or None if there are no curves.
+def getCurvesBounds(curves):
+    bounds = None
+    for curve in curves:
+        bbox = curve.boundingBox
+        lo, hi = bbox.minPoint, bbox.maxPoint
+        if bounds is None:
+            bounds = (lo.x, lo.y, hi.x, hi.y)
+        else:
+            bounds = (min(bounds[0], lo.x), min(bounds[1], lo.y),
+                      max(bounds[2], hi.x), max(bounds[3], hi.y))
+    return bounds
+
+
+# True if the curves sit where they would be had importSVG ignored its position
+# arguments, i.e. with the top-left of the diagram at the sketch origin rather
+# than at (xPos, yPos).
+def isImportPositionIgnored(bounds, xPos, yPos, width, height):
+    xCenter = (bounds[0] + bounds[2]) / 2
+    yCenter = (bounds[1] + bounds[3]) / 2
+    xIgnored, yIgnored = width / 2, -height / 2
+    distIgnored = math.hypot(xCenter - xIgnored, yCenter - yIgnored)
+    distExpected = math.hypot(xCenter - (xIgnored + xPos), yCenter - (yIgnored + yPos))
+    return distIgnored < distExpected
+
+
+# Some Fusion versions (seen in 2707.1.23) ignore the position passed to
+# Sketch.importSVG and always import at the sketch origin.  Detect that and move
+# the imported curves into place.  Does nothing if the position was honored.
+# Returns False if the curves needed to be moved but could not be.
+def fixImportPosition(sketch, curves, xPos, yPos, width, height):
+    bounds = getCurvesBounds(curves)
+    if bounds is None or not isImportPositionIgnored(bounds, xPos, yPos, width, height):
+        return True
+
+    entities = adsk.core.ObjectCollection.create()
+    for curve in curves:
+        entities.add(curve)
+
+    transform = adsk.core.Matrix3D.create()
+    transform.translation = adsk.core.Vector3D.create(xPos, yPos, 0)
+    try:
+        sketch.move(entities, transform)
+    except Exception:
+        print(traceback.format_exc())
+
+    return not isImportPositionIgnored(getCurvesBounds(curves), xPos, yPos, width, height)
 
 
 # Send information to the palette. This will trigger an event in the javascript
@@ -832,6 +882,9 @@ class CreateVoronoiCommandExecuteHandler(adsk.core.CommandEventHandler):
         else:
             yPos = _heightVoronoi
 
+        # Remember what is already in the sketch so the imported curves can be found.
+        existingCurves = [curve for curve in theSketch.sketchCurves]
+
         # import the temp svg file into the sketch.
         retValue = theSketch.importSVG(_svgFilePath, xPos, yPos, 1)    # (filePath, xPos, yPos, scale)
 
@@ -850,6 +903,17 @@ class CreateVoronoiCommandExecuteHandler(adsk.core.CommandEventHandler):
             setFixedSketchPoints(theSketch.sketchCurves, False)
 
         theSketch.isComputeDeferred = False
+
+        if retValue:
+            importedCurves = [curve for curve in theSketch.sketchCurves if curve not in existingCurves]
+            width = _profileWidth if _profileWidth > 0 else _widthVoronoi
+            height = _profileHeight if _profileHeight > 0 else _heightVoronoi
+            if not fixImportPosition(theSketch, importedCurves, xPos, yPos, width, height) and _ui:
+                unitsMgr = design.unitsManager
+                _ui.messageBox('The Voronoi was created at the sketch origin and could not be moved into place.\n\n'
+                    'To position it, move its curves by X = {} and Y = {}.'.format(
+                        unitsMgr.formatInternalValue(xPos, _units, True),
+                        unitsMgr.formatInternalValue(yPos, _units, True)))
  
 def run(context):
     try:
